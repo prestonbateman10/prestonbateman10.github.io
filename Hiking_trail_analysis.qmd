@@ -1,0 +1,250 @@
+---
+title: "Mapping the Wild: What Makes a National Park Trail Elite?"
+author: "Preston Bateman"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(tidyverse)
+library(jsonlite)
+library(units)
+library(emmeans)
+library(car)
+```
+
+# 1. What makes a hiking trail good?
+
+Humans have used the natural world for recreation since the beginning of time. From fishing to hunting, climbing to hiking, and mountain biking to gardening, mankind has found a variety of activities we find fun. Of these activities, recreational hiking has seen a meteoric rise in popularity among the masses. This begs the question... What makes hiking enjoyable? How does the type of trail, terrain, length, or scenery make a hike good?
+
+To find out, we looked at 3,313 trails across 58 National Parks and built a model to see what moves a trail's average rating on a 1 to 5 scale.
+
+We found that waterfalls, wildlife, trail length, and route type have the strongest relationships with highly rated hikes. A waterfall alone is linked to about a 0.21 point higher rating. Elevation gain didn't add anything once the other variables were in the model.
+
+Does a view matter more on some routes than others? Sort of. The test for it was borderline (p = .051), but when we look route by route, views only really help on out and back trails. On loops and point to point trails we couldn't detect a difference.
+
+As for the best park, after adjusting for trail length, elevation, difficulty, and everything else, Fort Pickens comes out on top. We'll also look at how much to trust that ranking.
+
+First we'll build the model, then look at route types and landmarks, then rank the parks, and finally check whether the model holds up.
+
+# 2. Model Specification & Interaction Analysis
+
+## 2.1 Loading data from all trails
+
+Since most readers are in the US, we changed trail length from meters to miles and elevation gain from meters to feet. We also dropped the old metric columns and turned the categorical variables into factors.
+
+```{r}
+#| label: load-data
+trails_raw <- fromJSON("all_trails.json")
+
+trails <- trails_raw %>%
+  mutate(
+    # US audience: meters -> miles for length, meters -> feet for elevation
+    length_miles = as.numeric(set_units(set_units(length_meters, "m"), "mi")),
+    elevation_gain_ft = as.numeric(set_units(set_units(elevation_gain_meters, "m"), "ft")),
+    difficulty_rating = factor(difficulty_rating),
+    route_type = factor(route_type),
+    park_name = factor(park_name)
+  ) %>%
+  select(-length_meters, -elevation_gain_meters)
+
+glimpse(trails)
+```
+
+The dataset from AllTrails includes 3,313 different trails from 58 National Parks around the United States. For each trail we have the average rating on a scale from 1.0 to 5.0, plus things like length, elevation gain, difficulty, route type, and whether it has a waterfall, wildlife, or views.
+
+## 2.2 Making a statistical model for trails
+
+To figure out what drives a trail's rating, we fit a multiple linear regression (ANCOVA) with average rating as the response. This lets us test the relationship between the characteristics of a hike and its rating. Here is what went into the model and why:
+
+- **Park:** Parks are very different places, so we include park name to account for that. It also lets us compare parks fairly later on.
+- **Length and elevation gain:** We want to make sure that whether a hike is long or short, steep or flat, it doesn't mask the effect of the other variables.
+- **Difficulty rating:** We adjust for difficulty beyond length and elevation gain so that, when we look at the effect of the other variables, difficulty doesn't confound it.
+- **Waterfalls and wildlife:** Including these lets us check how a trail's rating is related to having a waterfall or wildlife.
+- **Route type and views:** We test the interaction between these two to see how much a view matters on different kinds of routes. A view at the end of an out and back could make the whole trip worth it, while a loop might not need one as much.
+
+The model should give us a clue as to how a trail's rating is related to its characteristics.
+
+```{r}
+#| label: fit-model
+#| output: false
+model <- lm(
+  average_rating ~ park_name +
+    length_miles + elevation_gain_ft +
+    difficulty_rating +
+    has_waterfall + has_wildlife +
+    route_type * has_views,
+  data = trails
+)
+
+# Fit only. We interpret the model through ANOVA and emmeans in Part 3
+# instead of reading ~70 raw coefficients.
+summary(model)
+```
+
+# 3. Interpreting the results
+
+## 3.1 Does the interaction belong? (Type II ANOVA)
+
+We chose a significance level of .05. That means we're okay with about a 5% chance of calling something a real effect when it's really just random noise.
+
+```{r}
+#| label: anova
+car::Anova(model, type = "II")
+```
+
+The p-value for the interaction between route type and views is 0.051 (F = 2.98 on 2 and 3243 degrees of freedom). That's just over our cutoff, so we can't say there is a statistically significant interaction. It's really close though, so we'll keep it in the model and look at views for each route type later on.
+
+After controlling for all other variables, park, trail length, difficulty rating, route type, and whether or not the hike has views, wildlife, and a waterfall all have a statistically significant effect on the average rating of a hike. The views result is an average across route types.
+
+However, after accounting for all other variables, elevation gain does not have a significant relationship with average rating (p = .65).
+
+## 3.2 Route layout: loop vs. out and back (emmeans)
+
+If two trails have identical profiles, does a loop still beat an out and back? To find out, we calculate the adjusted mean rating for each route type and compare them in pairs.
+
+```{r}
+#| label: route-emmeans
+route_means <- emmeans(model, ~ route_type)
+route_means
+
+pairs(route_means, adjust = "tukey")
+```
+
+We used a significance level of .05 again. Since we are comparing three route types against each other, we used a Tukey adjustment. The more tests you run, the more likely you are to get a false alarm, and Tukey raises the bar a bit to account for that.
+
+Loop trails were rated about 0.14 points higher than out and back trails (adjusted p = .032), so that difference is statistically significant. Even for trails with identical profiles, loops have a small edge over out and backs.
+
+Point to point hikes had the highest average rating at 4.53 on the 1.0 to 5.0 scale, versus 4.25 for loops and 4.10 for out and backs. They were about 0.43 higher than out and back trails (p = .001) and about 0.28 higher than loops, but that last difference just misses significance after the adjustment (p = .056). Those estimates are also less precise, probably because there are far fewer point to point trails.
+
+Crowd favorite for route type is point to point trails. But since we can't statistically tell them apart from loops, loops are a close second. Out and back is the clear loser.
+
+```{r}
+#| label: interaction-plot
+interaction_df <- emmeans(model, ~ route_type * has_views) %>%
+  as_tibble()
+
+pd <- position_dodge(width = 0.3)
+
+ggplot(interaction_df, aes(x = route_type, y = emmean,
+                           color = has_views, group = has_views)) +
+  geom_point(size = 3, position = pd) +
+  geom_line(linewidth = 1, position = pd) +
+  geom_errorbar(aes(ymin = lower.CL, ymax = upper.CL),
+                width = 0.1, position = pd) +
+  labs(
+    title = "Effect of route type and views on trail rating",
+    subtitle = "Adjusted mean rating with 95% confidence intervals",
+    x = "Route type",
+    y = "Adjusted mean rating",
+    color = "Has views"
+  ) +
+  theme_minimal()
+```
+
+In the plot, out and back trails with views sit well above the ones without. On loops, the two points are almost on top of each other. Point to point flips the other way, but the error bars are huge, so we won't read much into that.
+
+## 3.3 Pricing the landmarks: waterfalls, wildlife, views
+
+```{r}
+#| label: landmarks
+# emmeans reports FALSE - TRUE, so a negative estimate means the feature is linked to a HIGHER rating.
+# With only two groups, the Tukey adjustment doesn't change anything, but it's harmless.
+
+# Waterfall: adjusted mean difference, everything else held constant
+emmeans(model, ~ has_waterfall) %>% pairs(adjust = "tukey")
+
+# Wildlife: same idea
+emmeans(model, ~ has_wildlife) %>% pairs(adjust = "tukey")
+
+# Views: read through the interaction, the effect of views within each route type
+emmeans(model, ~ has_views | route_type) %>% pairs(adjust = "tukey")
+```
+
+1. Holding all other factors constant, trails with waterfalls are associated with an average rating about 0.21 higher than trails without.
+2. Holding all other factors constant, trails with wildlife are associated with an average rating about 0.125 higher than trails without.
+3. Views depend on the route type, so we have to look at each one. On loops, trails with views are rated about 0.01 higher (p = .87), which is basically nothing. On out and back trails, views are worth about 0.23 (p = .002). On point to point trails, views are about 0.21 lower, but that isn't significant (p = .35) and the standard error is big, so we won't read into it.
+
+Views only have a statistically significant effect on rating on out and back trails. This is probably because out and back trails go until a viewpoint, so the view is the whole point of the trail. Our data can't test that though.
+
+So which landmark is worth the most? Waterfalls give the biggest boost that holds up everywhere, at about 0.21. Views on an out and back are about the same (0.23), but only on that route type. Wildlife is the smallest. If we have to pick one, waterfalls are the safest bet, and views are the best reward only if the trail is an out and back. The waterfall and out and back view numbers are close, so we wouldn't say one clearly beats the other.
+
+# 4. Leveling the Playing Field: Adjusted Park Leaderboard
+
+Raw trail averages across different parks can be misleading because some national parks have more challenging and rugged hikes. A park full of flat, easy walks can look better than it really is. Using emmeans, we hold trail length and elevation gain at their averages and average over the other features, so every park is compared on the same footing.
+
+```{r}
+#| label: park-table
+park_means <- emmeans(model, ~ park_name) %>%
+  as_tibble() %>%
+  arrange(desc(emmean))
+
+park_means %>%
+  select(park_name, emmean, lower.CL, upper.CL) %>%
+  slice_head(n = 10) %>%
+  knitr::kable(
+    digits = 2,
+    col.names = c("Park", "Adjusted mean rating", "Lower 95% CI", "Upper 95% CI"),
+    caption = "Top 10 parks by baseline-adjusted mean rating"
+  )
+```
+
+Here is the full ranking of all 58 parks.
+
+```{r}
+#| label: park-plot
+#| fig-height: 12
+ggplot(park_means, aes(x = emmean, y = fct_reorder(park_name, emmean))) +
+  geom_pointrange(aes(xmin = lower.CL, xmax = upper.CL), size = 0.4) +
+  labs(
+    title = "Average trail rating by National Park",
+    subtitle = "Baseline-adjusted means with 95% confidence intervals",
+    x = "Baseline-adjusted mean rating",
+    y = NULL
+  ) +
+  theme_minimal()
+```
+
+After adjusting for difficulty, trail length, and all other factors, Fort Pickens had the highest average rating for its trails compared to hikes in other national parks.
+
+Even though Fort Pickens has the highest average rating, the confidence intervals for the top parks overlap by a large margin. This means the true averages for the top parks (after adjusting for everything) may not differ all that much. Parks with only a few trails also have really wide intervals, so their spot in the ranking is less certain.
+
+# 5. Potential model weaknesses
+
+Here are the diagnostic plots for the model.
+
+```{r}
+#| label: diagnostics
+#| fig-height: 8
+par(mfrow = c(2, 2))
+plot(model)   # Residuals vs Fitted (linearity + equal variance),
+              # Normal Q-Q (normality), Scale-Location, Residuals vs Leverage
+par(mfrow = c(1, 1))
+```
+
+**Linearity:** Linearity is mostly satisfied. In the residuals versus fitted plot, the red line slopes down a little, but that's driven by a handful of points on the far left. The diagonal stripes come from ratings being whole or half numbers, not from a curve.
+
+**Equal variance:** This one is violated. Both the residuals versus fitted and the scale-location plots show more spread for trails with low predicted ratings than for high ones. Part of this is that ratings max out at 5, so trails predicted near 5 can't vary much.
+
+**Normality:** Normality is violated too. In the Q-Q plot the points only follow the line in the middle, and the lower end drops way below it. That means there are a lot more large negative residuals (errors) than a normal distribution would produce. Some trails are rated much lower than the model expects.
+
+**Independence:** This one is probably not fully met. Each trail has its own reviews, which helps, but the dataset may include overlapping hike segments, and trails in the same park are probably similar in ways the model doesn't capture. That could cause clusters of similar reviews. Having park name in the model helps with this, but it doesn't fully fix it.
+
+**Influential points:** No points get close to the Cook's distance lines, so no single trail is throwing off the results.
+
+**What this means for our conclusions:** With over 3,000 trails, our average effects (like the waterfall one) should hold up okay even though the errors aren't normal. The unequal variance means the standard errors and p-values could be a little off, so we should be careful with the borderline results, like the views interaction (p = .051) and point to point vs. loop (p = .056). Rankings for parks with only a few trails are the shakiest.
+
+# Big Picture
+
+Our findings suggest that point to point hikes and hikes with waterfalls and wildlife have the strongest relationship with higher ratings. Views help too, but mostly on out and back trails. Fort Pickens is the best park once we adjust for everything else, though not by a huge margin.
+
+The bottom line is, if you want to maximize the chances that people enjoy a trail, make sure it has a waterfall and wildlife, and if it's an out and back, make sure there's a view at the end.
+
+Keep in mind that these are relationships, not proof that any of these things cause higher ratings, and the model isn't perfect.
